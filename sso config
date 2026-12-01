@@ -1,0 +1,349 @@
+
+
+# =============================================================================
+# sso.yaml - Microsoft Entra ID SSO gateway (nginx + oauth2-proxy) for B2Bi/SFG
+# =============================================================================
+# Every line is followed by a comment line starting with "#  ↳":
+#   What = what the line does | Expected = the value it needs | e.g. = example
+# Comment lines are ignored by Kubernetes, nginx and oauth2-proxy.
+#
+# Flow: browser -> Ingress (https) -> Service -> nginx -> oauth2-proxy
+#       (Microsoft sign-in) -> nginx forwards to B2Bi with the user's email.
+#
+# YOU FILL 8 VALUES (marked FILL): TENANT_ID, CLIENT_ID, CLIENT_SECRET,
+# COOKIE_SECRET, <b2bi-namespace>, <company-email-domain>, <acr> (x2).
+# Everything else stays exactly as written.
+# =============================================================================
+
+# =========================================================== 1. Namespace
+apiVersion: v1
+#  ↳ What: Kubernetes API version for this object | Expected: v1 (fixed) | e.g. v1
+kind: Namespace
+#  ↳ What: object type: a separate area in the cluster | Expected: Namespace (fixed)
+metadata:
+#  ↳ What: start of the object's identity (name, labels)
+  name: sso-gateway
+  #  ↳ What: name of the namespace that holds all gateway objects | Expected: sso-gateway (fixed) | e.g. sso-gateway
+---
+# =========================================================== 2. Secret
+apiVersion: v1
+#  ↳ What: Kubernetes API version | Expected: v1 (fixed)
+kind: Secret
+#  ↳ What: object type: holds sensitive values | Expected: Secret (fixed)
+metadata:
+#  ↳ What: start of the object's identity
+  name: sso-gateway-oidc
+  #  ↳ What: Secret name; the Deployment (5) reads values from it | Expected: sso-gateway-oidc (fixed)
+  namespace: sso-gateway
+  #  ↳ What: namespace the Secret lives in | Expected: sso-gateway (fixed)
+type: Opaque
+#  ↳ What: generic key/value Secret | Expected: Opaque (fixed)
+stringData:
+#  ↳ What: the values below are typed as plain text; Kubernetes stores them encoded
+  TENANT_ID: "<directory-tenant-id>"
+  #  ↳ FILL. What: your Microsoft Entra tenant | Expected: Entra > App registrations > app > Overview > Directory (tenant) ID, in quotes | e.g. "3c558748-66ad-4ed7-b81a-a9bb5c32642c"
+  CLIENT_ID: "<application-client-id>"
+  #  ↳ FILL. What: which Entra app the gateway is | Expected: Overview > Application (client) ID (NOT Object ID), in quotes | e.g. "7367d07a-3a2b-4321-8916-44c580bd0adb"
+  CLIENT_SECRET: "<client-secret-value>"
+  #  ↳ FILL. What: the app's password to Microsoft | Expected: Certificates & secrets > client secret VALUE (not Secret ID), in quotes | e.g. "Abc8Q~xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  COOKIE_SECRET: "<random-32-byte-base64>"
+  #  ↳ FILL. What: key that seals users' login cookies | Expected: the string from Git Bash: openssl rand -base64 32 | tr -- '+/' '-_' , in quotes | e.g. "q7Vb3kXz9-T1mN_4pLwR8sYc2HdJ6fGa0eUiOx5rKtE="
+---
+# =========================================================== 3. nginx ConfigMap
+apiVersion: v1
+#  ↳ What: Kubernetes API version | Expected: v1 (fixed)
+kind: ConfigMap
+#  ↳ What: object type: holds a config file (not secret) | Expected: ConfigMap (fixed)
+metadata:
+#  ↳ What: start of the object's identity
+  name: sso-gateway-nginx
+  #  ↳ What: ConfigMap name; the Deployment mounts it | Expected: sso-gateway-nginx (fixed)
+  namespace: sso-gateway
+  #  ↳ What: namespace | Expected: sso-gateway (fixed)
+data:
+#  ↳ What: start of the files this ConfigMap holds
+  default.conf: |
+    #  ↳ What: file name; everything indented below is nginx's config, mounted at /etc/nginx/conf.d/default.conf
+    server {
+    #  ↳ What: start of one website definition
+        listen 8080;
+        #  ↳ What: port nginx listens on inside the pod | Expected: 8080 (fixed; non-root can't use 80)
+        absolute_redirect off;
+        #  ↳ What: send relative redirects (/path) so the public host name is kept | Expected: off (fixed)
+        proxy_buffer_size           128k;
+        #  ↳ What: buffer for response headers | Expected: 128k (fixed; Entra cookies are large)
+        proxy_buffers               4 256k;
+        #  ↳ What: buffers for responses | Expected: 4 256k (fixed)
+        proxy_busy_buffers_size     256k;
+        #  ↳ What: buffer limit while sending to the browser | Expected: 256k (fixed)
+        large_client_header_buffers 4 32k;
+        #  ↳ What: room for large request headers/cookies from browsers | Expected: 4 32k (fixed)
+        client_max_body_size        0;
+        #  ↳ What: maximum upload size; 0 = no limit (SFG file uploads) | Expected: 0 (fixed; nginx default is 1 MB)
+        proxy_read_timeout          300s;
+        #  ↳ What: how long to wait for a B2Bi response | Expected: 300s (fixed; slow pages/searches)
+        proxy_send_timeout          300s;
+        #  ↳ What: how long to wait while sending to B2Bi | Expected: 300s (fixed)
+
+        location = /favicon.ico { access_log off; return 204; }
+        #  ↳ What: answer the browser's icon request with "nothing", without sign-in | Expected: fixed (prevents sign-in loops)
+
+        location = /sso-denied {
+        #  ↳ What: page for Microsoft users who have no B2Bi account (B2Bi sends them here)
+            default_type text/html;
+            #  ↳ What: the page is HTML | Expected: text/html (fixed)
+            return 403 "<html><body><h2>Access denied</h2><p>Your Microsoft account is not set up in B2Bi.</p></body></html>";
+            #  ↳ What: HTTP 403 (forbidden) with this message | Expected: fixed; you may change the wording
+        }
+
+        location /oauth2/ {
+        #  ↳ What: sign-in URLs (/oauth2/start, /oauth2/callback, /oauth2/sign_out) go to oauth2-proxy
+            proxy_pass       http://127.0.0.1:4180;
+            #  ↳ What: oauth2-proxy in the same pod | Expected: http://127.0.0.1:4180 (fixed)
+            proxy_set_header Host $host;
+            #  ↳ What: pass the public host name | Expected: $host (fixed)
+            proxy_set_header X-Forwarded-Proto https;
+            #  ↳ What: tell oauth2-proxy the user is on https | Expected: https (fixed)
+            proxy_set_header X-Auth-Request-Redirect $request_uri;
+            #  ↳ What: remember the page the user asked for | Expected: $request_uri (fixed)
+        }
+
+        location = /oauth2/auth {
+        #  ↳ What: the "is this user signed in?" check that nginx runs on every page
+            internal;
+            #  ↳ What: only nginx itself may call it, not browsers | Expected: fixed
+            proxy_pass       http://127.0.0.1:4180;
+            #  ↳ What: ask oauth2-proxy | Expected: http://127.0.0.1:4180 (fixed)
+            proxy_set_header Host $host;
+            #  ↳ What: pass the public host name | Expected: $host (fixed)
+            proxy_set_header X-Forwarded-Proto https;
+            #  ↳ What: user is on https | Expected: https (fixed)
+            proxy_set_header Content-Length "";
+            #  ↳ What: the check sends no body | Expected: "" (fixed)
+            proxy_pass_request_body off;
+            #  ↳ What: don't forward uploads to the check | Expected: off (fixed)
+        }
+
+        location @signin { return 302 /oauth2/start?rd=$request_uri; }
+        #  ↳ What: not signed in -> go to Microsoft sign-in, then back to the page asked for | Expected: fixed
+
+        location = / { return 302 /filegateway/; }
+        #  ↳ What: the bare host name lands on Sterling File Gateway | Expected: /filegateway/ (or /dashboard/ to land on the dashboard)
+
+        location / {
+        #  ↳ What: every other page (SFG, dashboard, ...) - must be signed in
+            auth_request /oauth2/auth;
+            #  ↳ What: run the sign-in check first | Expected: /oauth2/auth (fixed)
+            error_page 401 = @signin;
+            #  ↳ What: 401 = not signed in -> @signin | Expected: fixed
+            auth_request_set $sso_email $upstream_http_x_auth_request_email;
+            #  ↳ What: save the verified email that oauth2-proxy returned | Expected: fixed
+            proxy_set_header X-Auth-Request-Email $sso_email;
+            #  ↳ What: send that email to B2Bi; replaces any fake header from the browser | Expected: fixed (must match B2Bi SSO_USER_HEADER)
+            proxy_set_header Host $host;
+            #  ↳ What: pass the public host name | Expected: $host (fixed)
+            proxy_set_header X-Forwarded-Proto https;
+            #  ↳ What: user is on https | Expected: https (fixed)
+            proxy_http_version 1.1;
+            #  ↳ What: talk HTTP/1.1 to B2Bi (it rejects 1.0) | Expected: 1.1 (fixed)
+            proxy_set_header Connection "";
+            #  ↳ What: keep connections to B2Bi open | Expected: "" (fixed)
+            proxy_pass http://ns-b2bi-asi-frontend-svc.<b2bi-namespace>.svc.cluster.local:35000;
+            #  ↳ FILL <b2bi-namespace>. What: B2Bi ASI Service inside the cluster, http port | Expected: namespace from `kubectl get svc -A | Select-String asi-frontend` (1st column) | e.g. http://ns-b2bi-asi-frontend-svc.b2bi-qa.svc.cluster.local:35000
+            proxy_redirect ~^http://[^/]+(/.*)$ $1;
+            #  ↳ What: turn B2Bi's internal http://host:port redirects into relative paths | Expected: fixed
+        }
+    }
+    #  ↳ What: end of the website definition
+---
+# =========================================================== 4. oauth2-proxy ConfigMap
+apiVersion: v1
+#  ↳ What: Kubernetes API version | Expected: v1 (fixed)
+kind: ConfigMap
+#  ↳ What: object type: holds a config file | Expected: ConfigMap (fixed)
+metadata:
+#  ↳ What: start of the object's identity
+  name: sso-gateway-oauth2-proxy
+  #  ↳ What: ConfigMap name; the Deployment mounts it | Expected: sso-gateway-oauth2-proxy (fixed)
+  namespace: sso-gateway
+  #  ↳ What: namespace | Expected: sso-gateway (fixed)
+data:
+#  ↳ What: start of the files this ConfigMap holds
+  oauth2-proxy.cfg: |
+    #  ↳ What: file name; everything indented below is oauth2-proxy's config
+    provider = "oidc"
+    #  ↳ What: sign-in protocol: OpenID Connect (how Entra ID signs users in) | Expected: "oidc" (fixed)
+    http_address = "127.0.0.1:4180"
+    #  ↳ What: listen only inside the pod; nginx is the only caller | Expected: "127.0.0.1:4180" (fixed)
+    redirect_url = "https://b2bisfg-sunlink-us-qa.sunlighthcm.com/oauth2/callback"
+    #  ↳ What: where Microsoft returns users after sign-in | Expected: EXACTLY one of the Entra redirect URIs | e.g. "https://b2bisfg-sunlink-us-qa.sunlighthcm.com/oauth2/callback"
+    scope = "openid email profile"
+    #  ↳ What: what to ask Microsoft for: sign-in, email, name | Expected: "openid email profile" (fixed)
+    email_domains = ["<company-email-domain>"]
+    #  ↳ FILL. What: only users with this email domain may sign in | Expected: part after @ in company emails | e.g. ["sunlighthcm.com"]
+    upstreams = ["static://202"]
+    #  ↳ What: nothing behind oauth2-proxy; it only answers nginx's checks | Expected: ["static://202"] (fixed)
+    set_xauthrequest = true
+    #  ↳ What: return the user's email to nginx (X-Auth-Request-Email) | Expected: true (fixed)
+    reverse_proxy = true
+    #  ↳ What: it sits behind a proxy (nginx) | Expected: true (fixed)
+    trusted_proxy_ips = ["127.0.0.1"]
+    #  ↳ What: trust forwarded headers only from nginx in the same pod | Expected: ["127.0.0.1"] (fixed)
+    skip_provider_button = true
+    #  ↳ What: go straight to Microsoft, no "Sign in with..." button page | Expected: true (fixed)
+    whitelist_domains = ["login.microsoftonline.com"]
+    #  ↳ What: allowed redirect target on logout (Microsoft sign-out page) | Expected: ["login.microsoftonline.com"] (fixed)
+    cookie_name = "_b2bi_sso"
+    #  ↳ What: name of the login cookie in the browser | Expected: "_b2bi_sso" (fixed)
+    cookie_secure = true
+    #  ↳ What: cookie only sent over https | Expected: true (fixed)
+    cookie_samesite = "lax"
+    #  ↳ What: cookie works on normal links, blocked on cross-site posts | Expected: "lax" (fixed)
+---
+# =========================================================== 5. Deployment
+apiVersion: apps/v1
+#  ↳ What: API version for Deployments | Expected: apps/v1 (fixed)
+kind: Deployment
+#  ↳ What: object type: keeps the pod running, recreates it if it dies | Expected: Deployment (fixed)
+metadata:
+#  ↳ What: start of the object's identity
+  name: sso-gateway
+  #  ↳ What: Deployment name | Expected: sso-gateway (fixed)
+  namespace: sso-gateway
+  #  ↳ What: namespace | Expected: sso-gateway (fixed)
+spec:
+#  ↳ What: start of what the Deployment should run
+  replicas: 1
+  #  ↳ What: how many gateway pods | Expected: 1 for QA | e.g. 2 later for availability
+  selector:
+  #  ↳ What: which pods this Deployment manages
+    matchLabels: { app: sso-gateway }
+    #  ↳ What: pods labeled app=sso-gateway | Expected: fixed (must match the template label)
+  template:
+  #  ↳ What: the pod blueprint
+    metadata:
+    #  ↳ What: identity given to each pod
+      labels: { app: sso-gateway }
+      #  ↳ What: label on each pod (used by selector and Service) | Expected: fixed
+    spec:
+    #  ↳ What: start of the pod's contents
+      containers:
+      #  ↳ What: the containers in the pod (two)
+        - name: nginx
+          #  ↳ What: container 1 name | Expected: nginx (fixed)
+          image: <acr>.azurecr.io/nginx-unprivileged:1.31.8-alpine3.24
+          #  ↳ FILL <acr>. What: approved nginx image in your registry | Expected: ACR Login server + repository path + tag, as shown in ACR > Repositories | e.g. sunlightqaacr.azurecr.io/nginx-unprivileged:1.31.8-alpine3.24
+          ports:
+          #  ↳ What: ports the container listens on
+            - { name: http, containerPort: 8080 }
+            #  ↳ What: nginx port, named "http" (the Service uses the name) | Expected: 8080 (fixed)
+          volumeMounts:
+          #  ↳ What: files placed into the container
+            - { name: nginx-conf, mountPath: /etc/nginx/conf.d, readOnly: true }
+            #  ↳ What: put default.conf (ConfigMap 3) where nginx reads it | Expected: fixed
+        - name: oauth2-proxy
+          #  ↳ What: container 2 name | Expected: oauth2-proxy (fixed)
+          image: <acr>.azurecr.io/oauth2-proxy:v7.15.6
+          #  ↳ FILL <acr>. What: approved oauth2-proxy image in your registry | Expected: ACR Login server + repository path + tag | e.g. sunlightqaacr.azurecr.io/oauth2-proxy:v7.15.6
+          args: ["--config=/etc/oauth2-proxy/oauth2-proxy.cfg"]
+          #  ↳ What: start oauth2-proxy with our config file | Expected: fixed
+          env:
+          #  ↳ What: environment variables, read from the Secret (2)
+            - name: TENANT_ID
+              #  ↳ What: variable name | Expected: TENANT_ID (fixed)
+              valueFrom: { secretKeyRef: { name: sso-gateway-oidc, key: TENANT_ID } }
+              #  ↳ What: value comes from Secret sso-gateway-oidc, key TENANT_ID | Expected: fixed
+            - name: OAUTH2_PROXY_OIDC_ISSUER_URL
+              #  ↳ What: your tenant's Microsoft sign-in address | Expected: fixed name
+              value: "https://login.microsoftonline.com/$(TENANT_ID)/v2.0"
+              #  ↳ What: built from TENANT_ID above | Expected: fixed | e.g. https://login.microsoftonline.com/3c558748-.../v2.0
+            - name: OAUTH2_PROXY_CLIENT_ID
+              #  ↳ What: which Entra app | Expected: fixed name
+              valueFrom: { secretKeyRef: { name: sso-gateway-oidc, key: CLIENT_ID } }
+              #  ↳ What: from the Secret, key CLIENT_ID | Expected: fixed
+            - name: OAUTH2_PROXY_CLIENT_SECRET
+              #  ↳ What: the app's password to Microsoft | Expected: fixed name
+              valueFrom: { secretKeyRef: { name: sso-gateway-oidc, key: CLIENT_SECRET } }
+              #  ↳ What: from the Secret, key CLIENT_SECRET | Expected: fixed
+            - name: OAUTH2_PROXY_COOKIE_SECRET
+              #  ↳ What: key that seals login cookies | Expected: fixed name
+              valueFrom: { secretKeyRef: { name: sso-gateway-oidc, key: COOKIE_SECRET } }
+              #  ↳ What: from the Secret, key COOKIE_SECRET | Expected: fixed
+          volumeMounts:
+          #  ↳ What: files placed into the container
+            - { name: oauth2-proxy-conf, mountPath: /etc/oauth2-proxy, readOnly: true }
+            #  ↳ What: put oauth2-proxy.cfg (ConfigMap 4) in place | Expected: fixed
+      volumes:
+      #  ↳ What: where the mounted files come from
+        - name: nginx-conf
+          #  ↳ What: volume name used by the nginx mount | Expected: fixed
+          configMap: { name: sso-gateway-nginx }
+          #  ↳ What: comes from ConfigMap 3 | Expected: fixed
+        - name: oauth2-proxy-conf
+          #  ↳ What: volume name used by the oauth2-proxy mount | Expected: fixed
+          configMap: { name: sso-gateway-oauth2-proxy }
+          #  ↳ What: comes from ConfigMap 4 | Expected: fixed
+---
+# =========================================================== 6. Service
+apiVersion: v1
+#  ↳ What: Kubernetes API version | Expected: v1 (fixed)
+kind: Service
+#  ↳ What: object type: a fixed internal name/IP in front of the pod | Expected: Service (fixed)
+metadata:
+#  ↳ What: start of the object's identity
+  name: sso-gateway
+  #  ↳ What: Service name; the Ingress points to it | Expected: sso-gateway (fixed)
+  namespace: sso-gateway
+  #  ↳ What: namespace | Expected: sso-gateway (fixed)
+spec:
+#  ↳ What: start of the Service settings
+  selector: { app: sso-gateway }
+  #  ↳ What: send traffic to pods with this label | Expected: fixed
+  ports:
+  #  ↳ What: ports the Service offers
+    - { name: http, port: 80, targetPort: http }
+    #  ↳ What: listen on 80, forward to the container port named http (8080) | Expected: fixed
+---
+# =========================================================== 7. Ingress
+apiVersion: networking.k8s.io/v1
+#  ↳ What: API version for Ingress | Expected: networking.k8s.io/v1 (fixed)
+kind: Ingress
+#  ↳ What: object type: puts the Service on a public host name | Expected: Ingress (fixed)
+metadata:
+#  ↳ What: start of the object's identity
+  name: sso-gateway
+  #  ↳ What: Ingress name | Expected: sso-gateway (fixed)
+  namespace: sso-gateway
+  #  ↳ What: namespace | Expected: sso-gateway (fixed)
+  annotations:
+  #  ↳ What: extra settings for the ingress controller
+    kubernetes.io/ingress.class: nginx-internal
+    #  ↳ What: which ingress controller serves this | Expected: same as b2b-ingress | e.g. nginx-internal
+    nginx.ingress.kubernetes.io/proxy-buffer-size: "128k"
+    #  ↳ What: room for the large Entra cookies at the ingress | Expected: "128k" (fixed)
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    #  ↳ What: no upload size limit at the ingress | Expected: "0" (fixed)
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    #  ↳ What: wait up to 5 minutes for responses | Expected: "300" (fixed)
+spec:
+#  ↳ What: start of the routing rules. No tls: section - same as b2b-ingress; the controller's default certificate serves https
+  rules:
+  #  ↳ What: list of host/path rules
+    - host: b2bisfg-sunlink-us-qa.sunlighthcm.com
+      #  ↳ What: the URL users type | Expected: the QA host, same as in redirect_url and Entra | e.g. b2bisfg-sunlink-us-qa.sunlighthcm.com
+      http:
+      #  ↳ What: start of the paths for that host
+        paths:
+        #  ↳ What: list of paths
+          - path: /
+            #  ↳ What: every path on the host | Expected: / (fixed)
+            pathType: Prefix
+            #  ↳ What: "/" matches everything under it | Expected: Prefix (fixed)
+            backend:
+            #  ↳ What: where matching requests go
+              service:
+              #  ↳ What: a Service inside the cluster
+                name: sso-gateway
+                #  ↳ What: the gateway Service (6), never straight to B2Bi | Expected: sso-gateway (fixed)
+                port: { name: http }
+                #  ↳ What: the Service port named http | Expected: fixed
