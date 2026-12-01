@@ -1,0 +1,173 @@
+
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sso-gateway
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: sso-gateway-oidc
+  namespace: sso-gateway
+type: Opaque
+stringData:
+  TENANT_ID: "<directory-tenant-id>"
+  CLIENT_ID: "<application-client-id>"
+  CLIENT_SECRET: "<client-secret-value>"
+  COOKIE_SECRET: "<random-32-byte-base64>"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sso-gateway-nginx
+  namespace: sso-gateway
+data:
+  default.conf: |
+    server {
+        listen 8080;
+        absolute_redirect off;
+        proxy_buffer_size           128k;
+        proxy_buffers               4 256k;
+        proxy_busy_buffers_size     256k;
+        large_client_header_buffers 4 32k;
+        client_max_body_size        0;
+        proxy_read_timeout          300s;
+        proxy_send_timeout          300s;
+
+        location = /favicon.ico { access_log off; return 204; }
+
+        location = /sso-denied {
+            default_type text/html;
+            return 403 "<html><body><h2>Access denied</h2><p>Your Microsoft account is not set up in B2Bi.</p></body></html>";
+        }
+
+        location /oauth2/ {
+            proxy_pass       http://127.0.0.1:4180;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_set_header X-Auth-Request-Redirect $request_uri;
+        }
+
+        location = /oauth2/auth {
+            internal;
+            proxy_pass       http://127.0.0.1:4180;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_set_header Content-Length "";
+            proxy_pass_request_body off;
+        }
+
+        location @signin { return 302 /oauth2/start?rd=$request_uri; }
+
+        location = / { return 302 /filegateway/; }
+
+        location / {
+            auth_request /oauth2/auth;
+            error_page 401 = @signin;
+            auth_request_set $sso_email $upstream_http_x_auth_request_email;
+            proxy_set_header X-Auth-Request-Email $sso_email;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_pass http://ns-b2bi-asi-frontend-svc.<b2bi-namespace>.svc.cluster.local:35000;
+            proxy_redirect ~^http://[^/]+(/.*)$ $1;
+        }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sso-gateway-oauth2-proxy
+  namespace: sso-gateway
+data:
+  oauth2-proxy.cfg: |
+    provider = "oidc"
+    http_address = "127.0.0.1:4180"
+    redirect_url = "https://b2bisfg-sunlink-us-qa.sunlighthcm.com/oauth2/callback"
+    scope = "openid email profile"
+    email_domains = ["<company-email-domain>"]
+    upstreams = ["static://202"]
+    set_xauthrequest = true
+    reverse_proxy = true
+    trusted_proxy_ips = ["127.0.0.1"]
+    skip_provider_button = true
+    whitelist_domains = ["login.microsoftonline.com"]
+    cookie_name = "_b2bi_sso"
+    cookie_secure = true
+    cookie_samesite = "lax"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sso-gateway
+  namespace: sso-gateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: sso-gateway }
+  template:
+    metadata:
+      labels: { app: sso-gateway }
+    spec:
+      containers:
+        - name: nginx
+          image: <acr>.azurecr.io/nginx-unprivileged:1.31.8-alpine3.24
+          ports:
+            - { name: http, containerPort: 8080 }
+          volumeMounts:
+            - { name: nginx-conf, mountPath: /etc/nginx/conf.d, readOnly: true }
+        - name: oauth2-proxy
+          image: <acr>.azurecr.io/oauth2-proxy:v7.15.6
+          args: ["--config=/etc/oauth2-proxy/oauth2-proxy.cfg"]
+          env:
+            - name: TENANT_ID
+              valueFrom: { secretKeyRef: { name: sso-gateway-oidc, key: TENANT_ID } }
+            - name: OAUTH2_PROXY_OIDC_ISSUER_URL
+              value: "https://login.microsoftonline.com/$(TENANT_ID)/v2.0"
+            - name: OAUTH2_PROXY_CLIENT_ID
+              valueFrom: { secretKeyRef: { name: sso-gateway-oidc, key: CLIENT_ID } }
+            - name: OAUTH2_PROXY_CLIENT_SECRET
+              valueFrom: { secretKeyRef: { name: sso-gateway-oidc, key: CLIENT_SECRET } }
+            - name: OAUTH2_PROXY_COOKIE_SECRET
+              valueFrom: { secretKeyRef: { name: sso-gateway-oidc, key: COOKIE_SECRET } }
+          volumeMounts:
+            - { name: oauth2-proxy-conf, mountPath: /etc/oauth2-proxy, readOnly: true }
+      volumes:
+        - name: nginx-conf
+          configMap: { name: sso-gateway-nginx }
+        - name: oauth2-proxy-conf
+          configMap: { name: sso-gateway-oauth2-proxy }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sso-gateway
+  namespace: sso-gateway
+spec:
+  selector: { app: sso-gateway }
+  ports:
+    - { name: http, port: 80, targetPort: http }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: sso-gateway
+  namespace: sso-gateway
+  annotations:
+    kubernetes.io/ingress.class: nginx-internal
+    nginx.ingress.kubernetes.io/proxy-buffer-size: "128k"
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+spec:
+  rules:
+    - host: b2bisfg-sunlink-us-qa.sunlighthcm.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: sso-gateway
+                port: { name: http }
